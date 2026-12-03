@@ -1,0 +1,85 @@
+#!/bin/sh
+set -e
+
+C8Y_TEDGE_FLEET_DIR="${C8Y_TEDGE_FLEET_DIR:-$HOME/.c8y-tedge/fleets}"
+
+if [ "${DEBUG:-}" = 1 ]; then
+    set -x
+fi
+
+usage() {
+    cat <<EOT >&2
+List the tedge-container-bundle fleets started by 'c8y tedge container-bundle fleet start'
+
+The fleets are read from \$C8Y_TEDGE_FLEET_DIR (default: \$HOME/.c8y-tedge/fleets)
+
+c8y tedge container-bundle fleet list
+
+Examples
+
+  c8y tedge container-bundle fleet list
+  # List all fleets and how many of their instances are running
+
+  c8y tedge container-bundle list
+  # List the individual instances (including the fleet instances)
+
+EOT
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+# Try auto detecting container cli (based on what is available)
+if [ -z "$C8Y_TEDGE_CONTAINER_CLI" ]; then
+    if command -V docker >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=docker
+    elif command -V nerdctl >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=nerdctl
+    elif command -V podman >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=podman
+    fi
+fi
+
+if [ -z "$C8Y_TEDGE_CONTAINER_CLI" ]; then
+    echo "Error: Could not find a container cli, e.g. docker, nerdctl, podman" >&2
+    exit 1
+fi
+
+if [ ! -d "$C8Y_TEDGE_FLEET_DIR" ] || [ -z "$(ls -A "$C8Y_TEDGE_FLEET_DIR" 2>/dev/null)" ]; then
+    echo "No fleets exist. dir=$C8Y_TEDGE_FLEET_DIR" >&2
+    exit 0
+fi
+
+env_value() {
+    # Read a value from a .env file (without sourcing it)
+    grep "^$1=" "$2" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d "'\""
+}
+
+(
+    for FLEET_DIR in "$C8Y_TEDGE_FLEET_DIR"/*/; do
+        [ -f "$FLEET_DIR/docker-compose.yaml" ] || continue
+        NAME=$(basename "$FLEET_DIR")
+
+        DEVICES=$(grep -c . "$FLEET_DIR/devices.txt" 2>/dev/null ||:)
+        STATES=$($C8Y_TEDGE_CONTAINER_CLI container list -a --filter "label=c8y.tedge.fleet=$NAME" --format "{{.State}}" 2>/dev/null ||:)
+        RUNNING=$(echo "$STATES" | grep -c '^running$' ||:)
+        DEPLOYMENT_MANAGER=$(env_value DEPLOYMENT_MANAGER "$FLEET_DIR/.env")
+        DEPLOYMENT_KEY=$(env_value DEPLOYMENT_KEY "$FLEET_DIR/.env")
+        URL=$(env_value TEDGE_C8Y_URL "$FLEET_DIR/.env")
+        if [ "$DEPLOYMENT_MANAGER" != 1 ]; then
+            DEPLOYMENT_KEY="-"
+        fi
+
+        printf '{"name":"%s","devices":"%s","running":"%s","deploymentKey":"%s","url":"%s","dir":"%s"}\n' \
+            "$NAME" "${DEVICES:-0}" "${RUNNING:-0}" "${DEPLOYMENT_KEY:--}" "https://${URL}" "${FLEET_DIR%/}"
+    done
+) | C8Y_SETTINGS_VIEWS_COLUMNPADDING=15 c8y util show --select name,devices,running,deploymentKey,url,dir

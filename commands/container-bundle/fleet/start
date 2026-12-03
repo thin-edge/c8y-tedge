@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+set -e
+
+FLEET_NAME="${FLEET_NAME:-}"
+COUNT="${COUNT:-3}"
+PREFIX="${PREFIX:-}"
+AUTH_TYPE="${AUTH_TYPE:-certificate}"
+IMAGE=${IMAGE:-}
+CHANNEL=${C8Y_TEDGE_CHANNEL:-release}
+DEPLOYMENT_MANAGER=${DEPLOYMENT_MANAGER:-1}
+DEPLOYMENT_KEY=${DEPLOYMENT_KEY:-demo}
+C8Y_TEDGE_FLEET_DIR="${C8Y_TEDGE_FLEET_DIR:-$HOME/.c8y-tedge/fleets}"
+FLEET_DIR=
+DRY_RUN=0
+
+if [ "${DEBUG:-}" = 1 ]; then
+    set -x
+fi
+
+usage() {
+    cat <<EOT >&2
+Start a fleet of tedge-container-bundle instances using a single docker compose file
+
+Each device is registered in Cumulocity and then all of the instances are started using
+docker compose (or podman compose). No ports are published on the host and the container
+engine socket is not mounted, so the instances don't conflict with each other or with
+other instances started by 'c8y tedge container-bundle start'.
+
+The Cumulocity Deployment Manager (Private Preview) flows are enabled by default in a fleet.
+The flows are only included in recent images, so use '--channel main' if the release image
+does not include them yet.
+
+The compose file (docker-compose.yaml) and its secrets (.env) are written to:
+
+  \$C8Y_TEDGE_FLEET_DIR/<NAME>  (default: \$HOME/.c8y-tedge/fleets/<NAME>)
+
+If the fleet already exists, then the existing instances are started again (the devices are not re-registered).
+
+c8y tedge container-bundle fleet start [NAME] [--count <int>] [--prefix <device_prefix>]
+
+Arguments
+  --count <int>                    Number of devices in the fleet. Defaults to 3
+  --prefix <device_prefix>         Prefix used for the device ids, e.g. '<prefix>01', '<prefix>02'. Defaults to '<NAME>-'
+  --auth-type <certificate|basic>  Authorization type to use when connection to Cumulocity. Allowed values: certificate, basic.
+                                   Defaults to 'certificate' which uses the Cumulocity Certificate Authority feature.
+                                   If the feature is not available then 'basic' is used
+  --channel <release|main>         Release channel of the image to use. Defaults to \$C8Y_TEDGE_CHANNEL or 'release'
+                                     release: ghcr.io/thin-edge/tedge-container-bundle:latest (official releases)
+                                     main:    ghcr.io/thin-edge/tedge-container-bundle-main:latest (built from the main branch)
+  --image <container_image>        Container image to use. Takes precedence over --channel
+  --deployment-key <key>           Deployment key evaluated by the Cumulocity Deployment Manager (Private Preview). Defaults to 'demo'
+  --no-deployment-manager          Don't enable the Cumulocity Deployment Manager (Private Preview) flows
+  --dir <path>                     Directory to write the fleet files to. Defaults to \$C8Y_TEDGE_FLEET_DIR/<NAME>.
+                                   Note: 'fleet list' only shows fleets under \$C8Y_TEDGE_FLEET_DIR, and the same
+                                   --dir value must be given to 'fleet stop' and 'fleet delete'
+  --dry                            Dry run. Show the compose file and the commands without registering devices or starting containers
+  --debug                          Turn on script debugging
+  --help|-h                        Show this help
+
+Examples
+
+  c8y tedge container-bundle fleet start
+  # Start a fleet of 3 devices using a randomly generated fleet name
+
+  c8y tedge container-bundle fleet start demo --count 5 --channel main
+  # Start a fleet called 'demo' with 5 devices (demo-01 to demo-05) using the image built from the main branch
+
+  c8y tedge container-bundle fleet start demo --deployment-key factory-a
+  # Start a fleet where the devices evaluate the 'factory-a' deployment
+
+  c8y tedge container-bundle fleet start demo --prefix site1_ --auth-type basic
+  # Start a fleet using basic auth and device ids site1_01, site1_02, site1_03
+
+  c8y tedge container-bundle fleet start demo --dry
+  # Show the compose file which would be generated without changing anything
+EOT
+}
+
+fail() {
+    echo "ERROR: $*" >&2;
+    exit 1;
+}
+
+POSITIONAL_ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --count|-n)
+            COUNT="$2"
+            shift
+            ;;
+        --prefix)
+            PREFIX="$2"
+            shift
+            ;;
+        --auth-type)
+            AUTH_TYPE="$2"
+            shift
+            ;;
+        --image)
+            IMAGE="$2"
+            shift
+            ;;
+        --channel)
+            CHANNEL="$2"
+            shift
+            ;;
+        --deployment-key)
+            DEPLOYMENT_KEY="$2"
+            shift
+            ;;
+        --deployment-manager)
+            DEPLOYMENT_MANAGER=1
+            ;;
+        --no-deployment-manager)
+            DEPLOYMENT_MANAGER=0
+            ;;
+        --dir)
+            FLEET_DIR="$2"
+            shift
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        --debug)
+            set -x
+            ;;
+        --dry)
+            DRY_RUN=1
+            ;;
+        *)
+            POSITIONAL_ARGS+=("$1")
+            ;;
+    esac
+    shift
+done
+
+# Only set if rest arguments are defined
+if [ "${#POSITIONAL_ARGS[@]}" -gt 0 ]; then
+    set -- "${POSITIONAL_ARGS[@]}"
+fi
+
+if [ $# -gt 0 ]; then
+    FLEET_NAME="$1"
+    shift
+fi
+
+if [ -z "$FLEET_NAME" ]; then
+    FLEET_NAME=$(c8y template execute -n --template "'fleet-' + _.Hex(6)")
+    echo "Using randomly generated fleet name: $FLEET_NAME" >&2
+fi
+
+# The fleet name is used as the compose project name
+if ! echo "$FLEET_NAME" | grep -Eq '^[a-z0-9][a-z0-9_-]*$'; then
+    fail "Invalid fleet name: '$FLEET_NAME'. It must only contain lowercase letters, digits, '-' and '_', and start with a letter or digit"
+fi
+
+if [ -z "$PREFIX" ]; then
+    PREFIX="${FLEET_NAME}-"
+fi
+if ! echo "$PREFIX" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]*$'; then
+    fail "Invalid device prefix: '$PREFIX'. It must only contain letters, digits, '.', '-' and '_'"
+fi
+
+if ! echo "$COUNT" | grep -Eq '^[0-9]+$' || [ "$COUNT" -lt 1 ]; then
+    fail "Invalid count: '$COUNT'. It must be a positive integer"
+fi
+
+case "$AUTH_TYPE" in
+    certificate|basic) ;;
+    *) fail "Invalid auth type: '$AUTH_TYPE'. Allowed values: certificate, basic" ;;
+esac
+
+if [ -z "$FLEET_DIR" ]; then
+    FLEET_DIR="$C8Y_TEDGE_FLEET_DIR/$FLEET_NAME"
+fi
+COMPOSE_FILE="$FLEET_DIR/docker-compose.yaml"
+ENV_FILE="$FLEET_DIR/.env"
+DEVICES_FILE="$FLEET_DIR/devices.txt"
+
+if [ -z "$IMAGE" ]; then
+    case "$CHANNEL" in
+        release)
+            IMAGE="ghcr.io/thin-edge/tedge-container-bundle:latest"
+            ;;
+        main)
+            IMAGE="ghcr.io/thin-edge/tedge-container-bundle-main:latest"
+            ;;
+        *)
+            fail "Invalid channel: '$CHANNEL'. Allowed values: release, main"
+            ;;
+    esac
+fi
+
+# Try auto detecting container cli (based on what is available)
+if [ -z "$C8Y_TEDGE_CONTAINER_CLI" ]; then
+    if command -V docker >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=docker
+    elif command -V nerdctl >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=nerdctl
+    elif command -V podman >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=podman
+    fi
+fi
+
+if [ -z "$C8Y_TEDGE_CONTAINER_CLI" ]; then
+    echo "Error: Could not find a container cli, e.g. docker, nerdctl, podman" >&2
+    exit 1
+fi
+
+COMPOSE_AVAILABLE=1
+if ! $C8Y_TEDGE_CONTAINER_CLI compose version >/dev/null 2>&1; then
+    COMPOSE_AVAILABLE=0
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "Warning: '$C8Y_TEDGE_CONTAINER_CLI compose' is not available" >&2
+    else
+        fail "'$C8Y_TEDGE_CONTAINER_CLI compose' is not available. Please install the compose plugin for your container cli"
+    fi
+fi
+
+COMPOSE=("$C8Y_TEDGE_CONTAINER_CLI" compose -p "$FLEET_NAME" -f "$COMPOSE_FILE")
+
+if [ "$DRY_RUN" = 1 ]; then
+    COMPOSE=(echo "[DRY_RUN]   " "${COMPOSE[@]}")
+fi
+
+echo "Using container cli: $C8Y_TEDGE_CONTAINER_CLI compose" >&2
+
+# Fleet already exists, so just start it again
+if [ -f "$COMPOSE_FILE" ]; then
+    echo "Fleet already exists, starting the existing instances. name=$FLEET_NAME, dir=$FLEET_DIR" >&2
+    echo "Note: --count, --prefix, --image, --channel, --auth-type and --deployment-* are ignored for existing fleets. Edit $ENV_FILE to change the image or deployment settings" >&2
+    "${COMPOSE[@]}" up -d
+    exit 0
+fi
+
+c8y_write() {
+    # Run a command which changes data in Cumulocity (or just print it in dry run mode)
+    if [ "$DRY_RUN" = 1 ]; then
+        # don't print any secrets
+        args=()
+        redact=0
+        for arg in "$@"; do
+            if [ "$redact" = 1 ]; then
+                arg="<redacted>"
+            fi
+            redact=0
+            case "$arg" in
+                --password|--one-time-password) redact=1 ;;
+            esac
+            args+=("$arg")
+        done
+        echo "[DRY_RUN]    c8y ${args[*]}" >&2
+        return 0
+    fi
+    c8y "$@"
+}
+
+supports_c8y_ca() {
+    ENABLED=$(c8y features get -n --key certificate-authority --select active -o csv 2>/dev/null ||:)
+    if [ "$ENABLED" != true ]; then
+        return 1
+    fi
+
+    # Apply minimum Cumulocity platform version check
+    if [ -z "$(c8y currenttenant version -n --filter "value version >2025.129.0" 2>/dev/null ||:)" ]; then
+        echo "INFO: Cumulocity version must be >2025.129.0 to use the certificate-authority feature" >&2
+        return 1
+    fi
+    return 0
+}
+
+delete_existing_registration() {
+    # Remove any existing registration and device user in case if the device was registered
+    # previously (potentially with a different auth type)
+    device_id="$1"
+    # Hide errors (e.g. registration not found), but keep the dry run output (which is written to stderr)
+    err_sink=/dev/null
+    if [ "$DRY_RUN" = 1 ]; then
+        err_sink=/dev/stderr
+    fi
+    c8y_write deviceregistration delete -n --id "$device_id" --force >/dev/null 2>"$err_sink" ||:
+    if ! c8y_write users delete -n --id "device_${device_id}" --silentExit --silentStatusCodes 404 --force >/dev/null 2>"$err_sink"; then
+        echo "Warning: Failed to delete the existing device user: device_${device_id}" >&2
+    fi
+}
+
+generate_password() {
+    c8y template execute -n --template "_.PasswordUrlSafe(31)"
+}
+
+if [ "$AUTH_TYPE" = certificate ]; then
+    if supports_c8y_ca; then
+        echo "Registering devices using the Cumulocity Certificate Authority feature" >&2
+    else
+        echo "Warning: The Cumulocity Certificate Authority feature is not available, so using basic auth instead" >&2
+        AUTH_TYPE=basic
+    fi
+fi
+
+C8Y_DOMAIN="${C8Y_DOMAIN:-}"
+if [ -z "$C8Y_DOMAIN" ]; then
+    C8Y_DOMAIN=$(c8y currenttenant get -n --select domainName -o csv 2>/dev/null ||:)
+fi
+if [ -z "$C8Y_DOMAIN" ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+        C8Y_DOMAIN="example.cumulocity.com"
+        echo "Warning: Could not get the Cumulocity domain, using a placeholder for the dry run: $C8Y_DOMAIN" >&2
+    else
+        fail "Could not get the Cumulocity domain. Please check that you have an active go-c8y-cli session"
+    fi
+fi
+
+if [ "$AUTH_TYPE" = basic ]; then
+    if [ -z "$C8Y_TENANT" ]; then
+        C8Y_TENANT=$(c8y session get -n --select tenant -o csv 2>/dev/null ||:)
+    fi
+    if [ -z "$C8Y_TENANT" ]; then
+        if [ "$DRY_RUN" = 1 ]; then
+            C8Y_TENANT="t12345"
+            echo "Warning: Could not get the Cumulocity tenant id, using a placeholder for the dry run: $C8Y_TENANT" >&2
+        else
+            fail "Could not get the Cumulocity tenant id. Please check that you have an active go-c8y-cli session"
+        fi
+    fi
+fi
+
+# Write to a temporary location in dry run mode so nothing is changed
+TARGET_FLEET_DIR="$FLEET_DIR"
+if [ "$DRY_RUN" = 1 ]; then
+    FLEET_DIR=$(mktemp -d)
+    COMPOSE_FILE="$FLEET_DIR/docker-compose.yaml"
+    ENV_FILE="$FLEET_DIR/.env"
+    DEVICES_FILE="$FLEET_DIR/devices.txt"
+    trap 'rm -rf "$FLEET_DIR"' EXIT
+fi
+
+mkdir -p "$FLEET_DIR"
+chmod 700 "$FLEET_DIR"
+
+# Write the compose and .env files to temporary files and only move them into place once all
+# devices are registered. A partially written compose file would otherwise be treated as an existing
+# (but invalid) fleet. devices.txt is written directly so that 'fleet delete' can still remove any
+# devices which were registered before a failure
+COMPOSE_FILE_TMP="$COMPOSE_FILE.tmp"
+ENV_FILE_TMP="$ENV_FILE.tmp"
+if [ "$DRY_RUN" != 1 ]; then
+    trap 'rm -f "$COMPOSE_FILE_TMP" "$ENV_FILE_TMP"' EXIT
+fi
+
+# Create the .env file (with restricted permissions) before writing any secrets to it
+: > "$ENV_FILE_TMP"
+chmod 600 "$ENV_FILE_TMP"
+
+cat <<EOT >> "$ENV_FILE_TMP"
+# Settings for the tedge-container-bundle fleet: $FLEET_NAME
+# This file contains device secrets, don't share it!
+TEDGE_IMAGE='$IMAGE'
+TEDGE_C8Y_URL='$C8Y_DOMAIN'
+DEPLOYMENT_MANAGER='$DEPLOYMENT_MANAGER'
+DEPLOYMENT_KEY='$DEPLOYMENT_KEY'
+EOT
+
+cat <<EOT > "$COMPOSE_FILE_TMP"
+# tedge-container-bundle fleet generated by 'c8y tedge container-bundle fleet start'
+# The device secrets are stored in the .env file next to this file
+name: $FLEET_NAME
+
+x-tedge: &tedge
+  image: \${TEDGE_IMAGE:?}
+  restart: unless-stopped
+  tmpfs:
+    - /tmp
+  labels:
+    c8y.tedge.container.bundle: "1"
+    c8y.tedge.fleet: "$FLEET_NAME"
+    c8y.url: "$C8Y_DOMAIN"
+
+x-tedge-env: &tedge-env
+  TEDGE_C8Y_URL: \${TEDGE_C8Y_URL:?}
+  TEDGE_C8Y_OPERATIONS_AUTO_LOG_UPLOAD: always
+  DEPLOYMENT_MANAGER: \${DEPLOYMENT_MANAGER:-0}
+  DEPLOYMENT_KEY: \${DEPLOYMENT_KEY:-demo}
+  # The fleet members have no access to a container engine (no docker socket), so disable the
+  # container plugins, otherwise they fail and the software list can't be reported
+  SERVICE_TEDGE_CONTAINER_PLUGIN: "0"
+  MANAGE_CONTAINERS: "0"
+
+services:
+EOT
+
+VOLUMES=""
+: > "$DEVICES_FILE"
+
+WIDTH=2
+if [ "$COUNT" -ge 100 ]; then
+    WIDTH=${#COUNT}
+fi
+
+i=1
+while [ "$i" -le "$COUNT" ]; do
+    INDEX=$(printf "%0${WIDTH}d" "$i")
+    DEVICE_ID="${PREFIX}${INDEX}"
+    # compose service names must be lowercase
+    SERVICE=$(echo "$DEVICE_ID" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_.\n-' '-')
+    SECRET_VAR="DEVICE_${INDEX}_SECRET"
+
+    echo "Registering device: $DEVICE_ID (auth=$AUTH_TYPE)" >&2
+    delete_existing_registration "$DEVICE_ID"
+
+    SECRET=$(generate_password)
+
+    if [ "$AUTH_TYPE" = basic ]; then
+        if ! c8y_write deviceregistration register-basic -n --id "$DEVICE_ID" --password "$SECRET" --force >/dev/null; then
+            fail "Failed to register device using basic auth. device=$DEVICE_ID"
+        fi
+        AUTH_ENV="      TEDGE_C8Y_AUTH_METHOD: basic
+      C8Y_DEVICE_USER: \"${C8Y_TENANT}/device_${DEVICE_ID}\"
+      C8Y_DEVICE_PASSWORD: \${${SECRET_VAR}:?}"
+    else
+        if ! c8y_write deviceregistration register-ca -n --id "$DEVICE_ID" --one-time-password "$SECRET" --force >/dev/null; then
+            fail "Failed to register device using the Cumulocity Certificate Authority feature. device=$DEVICE_ID"
+        fi
+        AUTH_ENV="      TEDGE_C8Y_AUTH_METHOD: auto
+      CA: c8y
+      DEVICE_ONE_TIME_PASSWORD: \${${SECRET_VAR}:?}"
+    fi
+
+    echo "${SECRET_VAR}='${SECRET}'" >> "$ENV_FILE_TMP"
+    echo "$DEVICE_ID" >> "$DEVICES_FILE"
+
+    cat <<EOT >> "$COMPOSE_FILE_TMP"
+  $SERVICE:
+    <<: *tedge
+    container_name: "$DEVICE_ID"
+    environment:
+      <<: *tedge-env
+      DEVICE_ID: "$DEVICE_ID"
+$AUTH_ENV
+    volumes:
+      - $SERVICE-data:/data/tedge
+      - $SERVICE-certs:/etc/tedge/device-certs
+
+EOT
+    VOLUMES="$VOLUMES
+  $SERVICE-data:
+  $SERVICE-certs:"
+    i=$((i + 1))
+done
+
+printf 'volumes:%s\n' "$VOLUMES" >> "$COMPOSE_FILE_TMP"
+
+# All devices are registered, so move the files into place (.env first as the compose file marks the fleet as existing)
+mv -f "$ENV_FILE_TMP" "$ENV_FILE"
+mv -f "$COMPOSE_FILE_TMP" "$COMPOSE_FILE"
+
+if [ "$DRY_RUN" = 1 ]; then
+    echo "" >&2
+    echo "[DRY_RUN] Generated compose file (would be written to $TARGET_FLEET_DIR/docker-compose.yaml):" >&2
+    echo "" >&2
+    cat "$COMPOSE_FILE" >&2
+    echo "" >&2
+    if [ "$COMPOSE_AVAILABLE" = 1 ] && ! "$C8Y_TEDGE_CONTAINER_CLI" compose -p "$FLEET_NAME" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" config --quiet; then
+        fail "The generated compose file is invalid"
+    fi
+    "${COMPOSE[@]}" pull
+    "${COMPOSE[@]}" up -d
+    exit 0
+fi
+
+echo "Fleet files written to: $FLEET_DIR" >&2
+
+"${COMPOSE[@]}" pull
+"${COMPOSE[@]}" up -d
+
+echo "" >&2
+echo "Started fleet '$FLEET_NAME' with $COUNT devices (Cumulocity Deployment Manager (Private Preview): $([ "$DEPLOYMENT_MANAGER" = 1 ] && echo "enabled, deployment_key=$DEPLOYMENT_KEY" || echo disabled))" >&2
+echo "Use 'c8y tedge container-bundle fleet list' to show the fleets, and 'c8y tedge container-bundle fleet delete $FLEET_NAME' to remove it" >&2
