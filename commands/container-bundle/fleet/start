@@ -355,12 +355,12 @@ ensure_group() {
     fi
 
     if [ "$DRY_RUN" = 1 ]; then
-        c8y_write devicegroups create -n --name "$group_name" --type c8y_DeviceGroup --select id -o csv
+        c8y_write devicegroups create -n --name "$group_name" --type c8y_DeviceGroup --select id -o csv --force
         GROUP_ID="<new_group_id>"
         return 0
     fi
 
-    GROUP_ID=$(c8y devicegroups create -n --name "$group_name" --type c8y_DeviceGroup --select id -o csv)
+    GROUP_ID=$(c8y devicegroups create -n --name "$group_name" --type c8y_DeviceGroup --select id -o csv --force)
     if [ -z "$GROUP_ID" ]; then
         return 1
     fi
@@ -379,7 +379,7 @@ add_connected_devices_to_group() {
             echo "Device has not connected yet, so it can't be added to the group yet (run this command again later). device=$device_id" >&2
             continue
         fi
-        c8y_write devicegroups assignDevice -n --group "$group_id" --newChildDevice "$mo_id" --silentExit --silentStatusCodes 409 --force >/dev/null ||
+        c8y_write devicegroups children assign -n --id "$group_id" --child "$mo_id" --childType asset --silentExit --silentStatusCodes 409 --force >/dev/null ||
             echo "Warning: Failed to add the device to the group. device=$device_id, group=$group_id" >&2
     done < "$DEVICES_FILE"
 }
