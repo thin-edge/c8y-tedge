@@ -79,6 +79,12 @@ if [ -z "$FLEET_DIR" ]; then
 fi
 COMPOSE_FILE="$FLEET_DIR/docker-compose.yaml"
 DEVICES_FILE="$FLEET_DIR/devices.txt"
+GROUP_FILE="$FLEET_DIR/group.txt"
+
+file_value() {
+    # Read a KEY=VALUE setting from a file (without sourcing it)
+    grep "^$1=" "$2" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d "'\""
+}
 
 # Only delete directories created by 'c8y tedge container-bundle fleet start'. devices.txt is always
 # written, but the compose file might be missing if the fleet start failed while registering the devices
@@ -152,14 +158,34 @@ if [ "$KEEP_DEVICE" != 1 ]; then
         # Remove any pending registration (e.g. if the device never connected)
         c8y_write deviceregistration delete -n --id "$DEVICE_ID" --silentExit --silentStatusCodes 404,403,401 --force >/dev/null 2>&1 ||:
     done < "$DEVICES_FILE"
+
+    # Delete the fleet's device group, but only if it was created by 'fleet start' and it is now empty
+    # (so that groups which existed before, or which contain other devices, are kept)
+    GROUP_ID=$(file_value id "$GROUP_FILE")
+    if [ -n "$GROUP_ID" ]; then
+        if [ "$(file_value created "$GROUP_FILE")" != 1 ]; then
+            echo "Keeping the device group as it was not created by the fleet. id=$GROUP_ID" >&2
+        elif [ "$DRY_RUN" = 1 ]; then
+            echo "[DRY_RUN]    c8y devicegroups delete --id $GROUP_ID (if the group has no other assets)" >&2
+        else
+            CHILDREN=$(c8y devicegroups get -n --id "$GROUP_ID" --select 'childAssets.references.*.managedObject.id' -o csv --silentExit --silentStatusCodes 404 2>/dev/null ||:)
+            if [ -n "$CHILDREN" ]; then
+                echo "Keeping the device group as it still contains other assets. id=$GROUP_ID" >&2
+            else
+                echo "Removing the device group. id=$GROUP_ID" >&2
+                c8y devicegroups delete -n --id "$GROUP_ID" --silentExit --silentStatusCodes 404 --force >/dev/null ||
+                    echo "Warning: Failed to delete the device group. id=$GROUP_ID" >&2
+            fi
+        fi
+    fi
 fi
 
 # Only remove the files created by the fleet start command (and the directory if it is then empty)
 if [ "$DRY_RUN" = 1 ]; then
-    echo "[DRY_RUN]    rm -f $COMPOSE_FILE $FLEET_DIR/.env $DEVICES_FILE $COMPOSE_FILE.tmp $FLEET_DIR/.env.tmp" >&2
+    echo "[DRY_RUN]    rm -f $COMPOSE_FILE $FLEET_DIR/.env $DEVICES_FILE $GROUP_FILE $COMPOSE_FILE.tmp $FLEET_DIR/.env.tmp" >&2
     echo "[DRY_RUN]    rmdir $FLEET_DIR" >&2
 else
-    rm -f "$COMPOSE_FILE" "$FLEET_DIR/.env" "$DEVICES_FILE" "$COMPOSE_FILE.tmp" "$FLEET_DIR/.env.tmp"
+    rm -f "$COMPOSE_FILE" "$FLEET_DIR/.env" "$DEVICES_FILE" "$GROUP_FILE" "$COMPOSE_FILE.tmp" "$FLEET_DIR/.env.tmp"
     if ! rmdir "$FLEET_DIR" 2>/dev/null; then
         echo "Warning: The fleet directory was not removed as it contains other files. dir=$FLEET_DIR" >&2
     fi

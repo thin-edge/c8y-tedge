@@ -11,6 +11,9 @@ DEPLOYMENT_MANAGER=${DEPLOYMENT_MANAGER:-1}
 DEPLOYMENT_KEY=${DEPLOYMENT_KEY:-demo}
 C8Y_TEDGE_FLEET_DIR="${C8Y_TEDGE_FLEET_DIR:-$HOME/.c8y-tedge/fleets}"
 FLEET_DIR=
+GROUP_NAME="${GROUP_NAME:-}"
+USE_GROUP=1
+OPEN_WEBSITE="${OPEN_WEBSITE:-1}"
 DRY_RUN=0
 
 if [ "${DEBUG:-}" = 1 ]; then
@@ -34,9 +37,12 @@ The compose file (docker-compose.yaml) and its secrets (.env) are written to:
 
   \$C8Y_TEDGE_FLEET_DIR/<NAME>  (default: \$HOME/.c8y-tedge/fleets/<NAME>)
 
+The devices are added to a root device group in Cumulocity, named after the fleet (the group is created if it
+does not exist), so that the fleet is easy to find. A device is added to the group when it connects for the first time.
+
 If the fleet already exists, then the existing instances are started again (the devices are not re-registered).
 
-c8y tedge container-bundle fleet start [NAME] [--count <int>] [--prefix <device_prefix>]
+c8y tedge container-bundle fleet start [NAME] [--count <int>] [--prefix <device_prefix>] [--skip-website]
 
 Arguments
   --count <int>                    Number of devices in the fleet. Defaults to 3
@@ -50,7 +56,11 @@ Arguments
   --image <container_image>        Container image to use. Takes precedence over --channel
   --deployment-key <key>           Deployment key evaluated by the Cumulocity Deployment Manager (Private Preview). Defaults to 'demo'
   --no-deployment-manager          Don't enable the Cumulocity Deployment Manager (Private Preview) flows
-  --dir <path>                     Directory to write the fleet files to. Defaults to \$C8Y_TEDGE_FLEET_DIR/<NAME>.
+  --group <name>                   Name of the root device group the devices are added to. Defaults to '<NAME>'
+  --no-group                       Don't add the devices to a device group
+  --skip-website                   Don't open the fleet's device group in the Device Management application.
+                                   By default it is opened, also when starting an existing fleet
+  --dir <path>                    Directory to write the fleet files to. Defaults to \$C8Y_TEDGE_FLEET_DIR/<NAME>.
                                    Note: 'fleet list' only shows fleets under \$C8Y_TEDGE_FLEET_DIR, and the same
                                    --dir value must be given to 'fleet stop' and 'fleet delete'
   --dry                            Dry run. Show the compose file and the commands without registering devices or starting containers
@@ -64,6 +74,12 @@ Examples
 
   c8y tedge container-bundle fleet start demo --count 5 --channel main
   # Start a fleet called 'demo' with 5 devices (demo-01 to demo-05) using the image built from the main branch
+
+  c8y tedge container-bundle fleet start demo --skip-website
+  # Start the 'demo' fleet (or start it again if it exists) without opening its device group in Device Management
+
+  c8y tedge container-bundle fleet start demo --group "Demo fleet"
+  # Start a fleet and add its devices to the device group 'Demo fleet'
 
   c8y tedge container-bundle fleet start demo --deployment-key factory-a
   # Start a fleet where the devices evaluate the 'factory-a' deployment
@@ -119,6 +135,16 @@ while [ $# -gt 0 ]; do
             FLEET_DIR="$2"
             shift
             ;;
+        --group)
+            GROUP_NAME="$2"
+            shift
+            ;;
+        --no-group)
+            USE_GROUP=0
+            ;;
+        --skip-website)
+            OPEN_WEBSITE=0
+            ;;
         --help|-h)
             usage
             exit 0
@@ -172,12 +198,41 @@ case "$AUTH_TYPE" in
     *) fail "Invalid auth type: '$AUTH_TYPE'. Allowed values: certificate, basic" ;;
 esac
 
+if [ -z "$GROUP_NAME" ]; then
+    GROUP_NAME="$FLEET_NAME"
+fi
+# The device registration takes a group path, where '/' separates the sub groups
+case "$GROUP_NAME" in
+    */*) fail "Invalid group name: '$GROUP_NAME'. It must not contain '/'" ;;
+esac
+
 if [ -z "$FLEET_DIR" ]; then
     FLEET_DIR="$C8Y_TEDGE_FLEET_DIR/$FLEET_NAME"
 fi
 COMPOSE_FILE="$FLEET_DIR/docker-compose.yaml"
 ENV_FILE="$FLEET_DIR/.env"
 DEVICES_FILE="$FLEET_DIR/devices.txt"
+GROUP_FILE="$FLEET_DIR/group.txt"
+
+file_value() {
+    # Read a KEY=VALUE setting from a file (without sourcing it)
+    grep "^$1=" "$2" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d "'\""
+}
+
+open_group() {
+    # Open the device group of the fleet in the Device Management application
+    group_id="$1"
+    if [ -z "$group_id" ]; then
+        # The fleet has no device group (e.g. --no-group), so there is nothing to open
+        return 0
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "[DRY_RUN]    c8y applications open --path '/apps/devicemanagement/index.html#/group/{device}' --device $group_id" >&2
+        return 0
+    fi
+    c8y applications open -n --path "/apps/devicemanagement/index.html#/group/{device}" --device "$group_id" ||
+        echo "Warning: Failed to open the device group. id=$group_id" >&2
+}
 
 if [ -z "$IMAGE" ]; then
     case "$CHANNEL" in
@@ -226,14 +281,6 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 echo "Using container cli: $C8Y_TEDGE_CONTAINER_CLI compose" >&2
-
-# Fleet already exists, so just start it again
-if [ -f "$COMPOSE_FILE" ]; then
-    echo "Fleet already exists, starting the existing instances. name=$FLEET_NAME, dir=$FLEET_DIR" >&2
-    echo "Note: --count, --prefix, --image, --channel, --auth-type and --deployment-* are ignored for existing fleets. Edit $ENV_FILE to change the image or deployment settings" >&2
-    "${COMPOSE[@]}" up -d
-    exit 0
-fi
 
 c8y_write() {
     # Run a command which changes data in Cumulocity (or just print it in dry run mode)
@@ -290,6 +337,108 @@ generate_password() {
     c8y template execute -n --template "_.PasswordUrlSafe(31)"
 }
 
+GROUP_ID=
+GROUP_CREATED=0
+ensure_group() {
+    # Find the root device group with the given name, or create it. The group is created up front
+    # (rather than leaving it to the device registration) so that it exists before the devices connect,
+    # e.g. to open it in the browser
+    group_name="$1"
+    existing=$(c8y devicegroups list -n --name "$group_name" --type c8y_DeviceGroup --pageSize 2 --select id -o csv 2>/dev/null ||:)
+    GROUP_ID=$(echo "$existing" | head -n1)
+    if [ -n "$GROUP_ID" ]; then
+        if [ "$(echo "$existing" | grep -c .)" -gt 1 ]; then
+            echo "Warning: There is more than one root device group called '$group_name', using id=$GROUP_ID. The devices might be added to another group with the same name" >&2
+        fi
+        echo "Using existing device group: name=$group_name, id=$GROUP_ID" >&2
+        return 0
+    fi
+
+    if [ "$DRY_RUN" = 1 ]; then
+        c8y_write devicegroups create -n --name "$group_name" --type c8y_DeviceGroup --select id -o csv --force
+        GROUP_ID="<new_group_id>"
+        return 0
+    fi
+
+    GROUP_ID=$(c8y devicegroups create -n --name "$group_name" --type c8y_DeviceGroup --select id -o csv --force)
+    if [ -z "$GROUP_ID" ]; then
+        return 1
+    fi
+    GROUP_CREATED=1
+    echo "Created device group: name=$group_name, id=$GROUP_ID" >&2
+}
+
+add_connected_devices_to_group() {
+    # Add the devices of the fleet which already exist in Cumulocity (they have connected at least once)
+    # to the device group. Used for fleets started before they had a device group
+    group_id="$1"
+    total=$(grep -c . "$DEVICES_FILE" ||:)
+    echo "Checking that the $total devices of the fleet are in the device group (id=$group_id)" >&2
+
+    # Get the group's members once, so devices which are already in it are skipped without any further requests
+    members=$(c8y devicegroups children list -n --id "$group_id" --childType asset --includeAll --pageSize 2000 --select id -o csv --silentExit --silentStatusCodes 404 2>/dev/null ||:)
+
+    index=0
+    in_group=0
+    added=0
+    not_connected=0
+    failed=0
+    while read -r device_id; do
+        [ -n "$device_id" ] || continue
+        index=$((index + 1))
+        mo_id=$(c8y identity get -n --name "$device_id" --select managedObject.id -o csv --silentExit --silentStatusCodes 404 2>/dev/null ||:)
+        if [ -z "$mo_id" ]; then
+            echo "  [$index/$total] $device_id: not connected yet, so it will be added to the group later (run this command again)" >&2
+            not_connected=$((not_connected + 1))
+            continue
+        fi
+        if echo "$members" | grep -qx "$mo_id"; then
+            echo "  [$index/$total] $device_id: already in the group" >&2
+            in_group=$((in_group + 1))
+            continue
+        fi
+        if c8y_write devicegroups children assign -n --id "$group_id" --child "$mo_id" --childType asset --silentExit --silentStatusCodes 409 --force >/dev/null; then
+            echo "  [$index/$total] $device_id: added to the group" >&2
+            added=$((added + 1))
+        else
+            echo "  [$index/$total] $device_id: Warning: failed to add the device to the group" >&2
+            failed=$((failed + 1))
+        fi
+    done < "$DEVICES_FILE"
+    echo "Device group check done: added=$added, already_in_group=$in_group, not_connected=$not_connected, failed=$failed" >&2
+}
+
+# Fleet already exists, so just start it again
+if [ -f "$COMPOSE_FILE" ]; then
+    echo "Fleet already exists, starting the existing instances. name=$FLEET_NAME, dir=$FLEET_DIR" >&2
+    echo "Note: --count, --prefix, --image, --channel, --auth-type and --deployment-* are ignored for existing fleets. Edit $ENV_FILE to change the image or deployment settings" >&2
+
+    GROUP_ID=$(file_value id "$GROUP_FILE")
+    if [ -z "$GROUP_ID" ] && [ "$USE_GROUP" = 1 ]; then
+        # Fleet was created without a device group (e.g. by an older version of this command)
+        if ensure_group "$GROUP_NAME"; then
+            if [ "$DRY_RUN" != 1 ]; then
+                {
+                    echo "id=$GROUP_ID"
+                    echo "name=$GROUP_NAME"
+                    echo "created=$GROUP_CREATED"
+                } > "$GROUP_FILE"
+            fi
+        else
+            echo "Warning: Failed to create the device group: $GROUP_NAME" >&2
+        fi
+    fi
+    if [ -n "$GROUP_ID" ] && [ "$USE_GROUP" = 1 ]; then
+        add_connected_devices_to_group "$GROUP_ID"
+    fi
+
+    "${COMPOSE[@]}" up -d
+    if [ "$OPEN_WEBSITE" = 1 ]; then
+        open_group "$GROUP_ID"
+    fi
+    exit 0
+fi
+
 if [ "$AUTH_TYPE" = certificate ]; then
     if supports_c8y_ca; then
         echo "Registering devices using the Cumulocity Certificate Authority feature" >&2
@@ -333,11 +482,27 @@ if [ "$DRY_RUN" = 1 ]; then
     COMPOSE_FILE="$FLEET_DIR/docker-compose.yaml"
     ENV_FILE="$FLEET_DIR/.env"
     DEVICES_FILE="$FLEET_DIR/devices.txt"
+    GROUP_FILE="$FLEET_DIR/group.txt"
     trap 'rm -rf "$FLEET_DIR"' EXIT
 fi
 
 mkdir -p "$FLEET_DIR"
 chmod 700 "$FLEET_DIR"
+
+# Device group of the fleet. group.txt is written straight away, so that 'fleet delete' can remove
+# a group created here even if the fleet start fails afterwards
+REGISTER_GROUP_ARGS=()
+if [ "$USE_GROUP" = 1 ]; then
+    if ! ensure_group "$GROUP_NAME"; then
+        fail "Failed to create the device group: $GROUP_NAME. Use --no-group to start the fleet without a device group"
+    fi
+    {
+        echo "id=$GROUP_ID"
+        echo "name=$GROUP_NAME"
+        echo "created=$GROUP_CREATED"
+    } > "$GROUP_FILE"
+    REGISTER_GROUP_ARGS=(--group "$GROUP_NAME")
+fi
 
 # Write the compose and .env files to temporary files and only move them into place once all
 # devices are registered. A partially written compose file would otherwise be treated as an existing
@@ -412,14 +577,14 @@ while [ "$i" -le "$COUNT" ]; do
     SECRET=$(generate_password)
 
     if [ "$AUTH_TYPE" = basic ]; then
-        if ! c8y_write deviceregistration register-basic -n --id "$DEVICE_ID" --password "$SECRET" --force >/dev/null; then
+        if ! c8y_write deviceregistration register-basic -n --id "$DEVICE_ID" --password "$SECRET" "${REGISTER_GROUP_ARGS[@]}" --force >/dev/null; then
             fail "Failed to register device using basic auth. device=$DEVICE_ID"
         fi
         AUTH_ENV="      TEDGE_C8Y_AUTH_METHOD: basic
       C8Y_DEVICE_USER: \"${C8Y_TENANT}/device_${DEVICE_ID}\"
       C8Y_DEVICE_PASSWORD: \${${SECRET_VAR}:?}"
     else
-        if ! c8y_write deviceregistration register-ca -n --id "$DEVICE_ID" --one-time-password "$SECRET" --force >/dev/null; then
+        if ! c8y_write deviceregistration register-ca -n --id "$DEVICE_ID" --one-time-password "$SECRET" "${REGISTER_GROUP_ARGS[@]}" --force >/dev/null; then
             fail "Failed to register device using the Cumulocity Certificate Authority feature. device=$DEVICE_ID"
         fi
         AUTH_ENV="      TEDGE_C8Y_AUTH_METHOD: auto
@@ -466,6 +631,9 @@ if [ "$DRY_RUN" = 1 ]; then
     fi
     "${COMPOSE[@]}" pull
     "${COMPOSE[@]}" up -d
+    if [ "$OPEN_WEBSITE" = 1 ]; then
+        open_group "$GROUP_ID"
+    fi
     exit 0
 fi
 
@@ -476,4 +644,11 @@ echo "Fleet files written to: $FLEET_DIR" >&2
 
 echo "" >&2
 echo "Started fleet '$FLEET_NAME' with $COUNT devices (Cumulocity Deployment Manager (Private Preview): $([ "$DEPLOYMENT_MANAGER" = 1 ] && echo "enabled, deployment_key=$DEPLOYMENT_KEY" || echo disabled))" >&2
+if [ -n "$GROUP_ID" ]; then
+    echo "The devices are added to the device group '$GROUP_NAME' (id=$GROUP_ID) when they connect for the first time" >&2
+fi
 echo "Use 'c8y tedge container-bundle fleet list' to show the fleets, and 'c8y tedge container-bundle fleet delete $FLEET_NAME' to remove it" >&2
+
+if [ "$OPEN_WEBSITE" = 1 ]; then
+    open_group "$GROUP_ID"
+fi
