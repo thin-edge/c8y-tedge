@@ -372,16 +372,40 @@ add_connected_devices_to_group() {
     # Add the devices of the fleet which already exist in Cumulocity (they have connected at least once)
     # to the device group. Used for fleets started before they had a device group
     group_id="$1"
+    total=$(grep -c . "$DEVICES_FILE" ||:)
+    echo "Checking that the $total devices of the fleet are in the device group (id=$group_id)" >&2
+
+    # Get the group's members once, so devices which are already in it are skipped without any further requests
+    members=$(c8y devicegroups children list -n --id "$group_id" --childType asset --includeAll --pageSize 2000 --select id -o csv --silentExit --silentStatusCodes 404 2>/dev/null ||:)
+
+    index=0
+    in_group=0
+    added=0
+    not_connected=0
+    failed=0
     while read -r device_id; do
         [ -n "$device_id" ] || continue
+        index=$((index + 1))
         mo_id=$(c8y identity get -n --name "$device_id" --select managedObject.id -o csv --silentExit --silentStatusCodes 404 2>/dev/null ||:)
         if [ -z "$mo_id" ]; then
-            echo "Device has not connected yet, so it can't be added to the group yet (run this command again later). device=$device_id" >&2
+            echo "  [$index/$total] $device_id: not connected yet, so it will be added to the group later (run this command again)" >&2
+            not_connected=$((not_connected + 1))
             continue
         fi
-        c8y_write devicegroups children assign -n --id "$group_id" --child "$mo_id" --childType asset --silentExit --silentStatusCodes 409 --force >/dev/null ||
-            echo "Warning: Failed to add the device to the group. device=$device_id, group=$group_id" >&2
+        if echo "$members" | grep -qx "$mo_id"; then
+            echo "  [$index/$total] $device_id: already in the group" >&2
+            in_group=$((in_group + 1))
+            continue
+        fi
+        if c8y_write devicegroups children assign -n --id "$group_id" --child "$mo_id" --childType asset --silentExit --silentStatusCodes 409 --force >/dev/null; then
+            echo "  [$index/$total] $device_id: added to the group" >&2
+            added=$((added + 1))
+        else
+            echo "  [$index/$total] $device_id: Warning: failed to add the device to the group" >&2
+            failed=$((failed + 1))
+        fi
     done < "$DEVICES_FILE"
+    echo "Device group check done: added=$added, already_in_group=$in_group, not_connected=$not_connected, failed=$failed" >&2
 }
 
 # Fleet already exists, so just start it again
