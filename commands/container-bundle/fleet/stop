@@ -1,0 +1,118 @@
+#!/bin/sh
+set -e
+
+C8Y_TEDGE_FLEET_DIR="${C8Y_TEDGE_FLEET_DIR:-$HOME/.c8y-tedge/fleets}"
+FLEET_DIR=
+DRY_RUN=0
+DOWN=0
+
+if [ "${DEBUG:-}" = 1 ]; then
+    set -x
+fi
+
+usage() {
+    cat <<EOT >&2
+Stop a tedge-container-bundle fleet (but don't delete it)
+
+c8y tedge container-bundle fleet stop <NAME> [--down]
+
+Arguments
+  --down          Remove the containers (but keep the volumes) instead of only stopping them
+  --dir <path>    Directory of the fleet files. Defaults to \$C8Y_TEDGE_FLEET_DIR/<NAME>
+  --dry           Dry run. Only show the commands which would be run
+
+Examples
+
+  c8y tedge container-bundle fleet stop demo
+  # Stop all instances of the 'demo' fleet
+
+  c8y tedge container-bundle fleet stop demo --down
+  # Stop and remove the containers of the 'demo' fleet (the volumes are kept)
+
+EOT
+}
+
+fail() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+POSITIONAL_ARGS=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --down)
+            DOWN=1
+            ;;
+        --dir)
+            FLEET_DIR="$2"
+            shift
+            ;;
+        --dry)
+            DRY_RUN=1
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            POSITIONAL_ARGS="$POSITIONAL_ARGS $1"
+            ;;
+    esac
+    shift
+done
+
+# shellcheck disable=SC2086
+set -- $POSITIONAL_ARGS
+
+if [ $# -lt 1 ]; then
+    fail "Missing fleet name"
+fi
+NAME="$1"
+shift
+
+if [ -z "$FLEET_DIR" ]; then
+    FLEET_DIR="$C8Y_TEDGE_FLEET_DIR/$NAME"
+fi
+COMPOSE_FILE="$FLEET_DIR/docker-compose.yaml"
+
+if [ ! -f "$COMPOSE_FILE" ]; then
+    fail "Fleet does not exist. name=$NAME, file=$COMPOSE_FILE"
+fi
+
+# Try auto detecting container cli (based on what is available)
+if [ -z "$C8Y_TEDGE_CONTAINER_CLI" ]; then
+    if command -V docker >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=docker
+    elif command -V nerdctl >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=nerdctl
+    elif command -V podman >/dev/null 2>&1; then
+        C8Y_TEDGE_CONTAINER_CLI=podman
+    fi
+fi
+
+if [ -z "$C8Y_TEDGE_CONTAINER_CLI" ]; then
+    echo "Error: Could not find a container cli, e.g. docker, nerdctl, podman" >&2
+    exit 1
+fi
+
+echo "Using container cli: $C8Y_TEDGE_CONTAINER_CLI compose" >&2
+
+DRY_PREFIX=
+if [ "$DRY_RUN" = 1 ]; then
+    DRY_PREFIX="echo [DRY_RUN]   "
+fi
+
+compose() {
+    $DRY_PREFIX "$C8Y_TEDGE_CONTAINER_CLI" compose -p "$NAME" -f "$COMPOSE_FILE" "$@"
+}
+
+if [ "$DOWN" = 1 ]; then
+    echo "Stopping and removing the containers of the fleet (volumes are kept): name=$NAME" >&2
+    compose down
+else
+    echo "Stopping the fleet: name=$NAME" >&2
+    compose stop
+fi
+
+echo "Stopped the fleet. Use 'c8y tedge container-bundle fleet start $NAME' to start it again" >&2

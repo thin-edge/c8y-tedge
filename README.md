@@ -115,6 +115,66 @@ c8y tedge container-bundle list
 c8y tedge container-bundle stop tedge12345
 ```
 
+#### Try the Cumulocity Deployment Manager (Private Preview)
+
+The tedge-container-bundle includes thin-edge.io flows for the Cumulocity Deployment Manager (Private Preview). The flows are off by default, so you need to enable them when starting the instance:
+
+```sh
+# Start an instance with the Cumulocity Deployment Manager (Private Preview) flows enabled
+c8y tedge container-bundle start tedge12345 --deployment-manager --channel main
+
+# Use a custom deployment key (defaults to 'demo'). This also enables the flows
+c8y tedge container-bundle start tedge12345 --deployment-key factory-a --channel main
+```
+
+The options only apply when a new instance is created. Use `--channel main` if the release image does not include the flows yet. Your Cumulocity tenant also needs access to the Private Preview.
+
+The options set the `DEPLOYMENT_MANAGER=1` and `DEPLOYMENT_KEY=<key>` environment variables in the container, so you can also use these variables if you start the container yourself.
+
+### Start a fleet of tedge-container-bundle containers
+
+The `container-bundle fleet` subcommands start multiple tedge-container-bundle instances from a single docker compose file. This is useful to try out features that work on groups of devices, like the Cumulocity Deployment Manager (Private Preview), which is enabled by default in a fleet.
+
+Each device is registered in Cumulocity using the Cumulocity Certificate Authority feature (or basic auth if the feature is not available). The instances don't publish any ports on the host and don't mount the container engine socket, so they don't conflict with each other.
+
+```sh
+# Start a fleet called 'demo' with 3 devices (demo-01, demo-02, demo-03)
+c8y tedge container-bundle fleet start demo --channel main
+
+# Start a fleet with 10 devices which evaluate the 'factory-a' deployment
+c8y tedge container-bundle fleet start factory --count 10 --deployment-key factory-a --channel main
+
+# Use a custom device prefix (site1_01, site1_02, ...) and basic auth
+c8y tedge container-bundle fleet start site1 --prefix site1_ --auth-type basic
+
+# Start a fleet without the Cumulocity Deployment Manager (Private Preview) flows
+c8y tedge container-bundle fleet start plain --no-deployment-manager
+
+# Show the compose file which would be generated, without changing anything
+c8y tedge container-bundle fleet start demo --dry
+```
+
+The fleet files are written to `~/.c8y-tedge/fleets/<name>/` (or `$C8Y_TEDGE_FLEET_DIR/<name>/`):
+
+* `docker-compose.yaml`: one service per device, each with its own volumes
+* `.env`: the image, deployment settings and device secrets (only readable by the current user)
+* `devices.txt`: the device ids, used to delete the devices from Cumulocity
+
+You can manage a fleet with the generated files directly, e.g. `docker compose -f ~/.c8y-tedge/fleets/demo/docker-compose.yaml logs -f`, or edit the `.env` file to change the image or the deployment key and run `fleet start` again.
+
+```sh
+# List the fleets
+c8y tedge container-bundle fleet list
+
+# Stop a fleet (start it again using 'fleet start')
+c8y tedge container-bundle fleet stop demo
+
+# Delete a fleet, its volumes and its devices in Cumulocity
+c8y tedge container-bundle fleet delete demo
+```
+
+The fleet instances also show up in `c8y tedge container-bundle list`, and you can open a shell in one of them using `c8y tedge container-bundle shell demo-01`.
+
 ### Bootstrap device via ssh
 
 Bootstrap a thin-edge.io enable device using SSH.

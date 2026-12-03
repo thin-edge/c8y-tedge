@@ -14,6 +14,8 @@ STANDARD_PORTS=${STANDARD_PORTS:-1}
 PORT_OFFSET=0
 DRY_RUN=0
 NETWORK=${NETWORK:-tedge}
+DEPLOYMENT_MANAGER=${DEPLOYMENT_MANAGER:-0}
+DEPLOYMENT_KEY=${DEPLOYMENT_KEY:-}
 
 if [ "${DEBUG:-}" = 1 ]; then
     set -x
@@ -46,6 +48,13 @@ Arguments
   --port-offset <int>              Offset the published ports by a given number, e.g. 100. This can avoid conflicting with other services
                                    using the standard ports, 1883, 8000 and 8001.
   --publish-all                    Publish all tedge ports to randomized ports on the host
+  --deployment-manager             Enable the Cumulocity Deployment Manager (Private Preview) flows in the container.
+                                   Off by default. Requires a tedge-container-bundle image which includes the flows,
+                                   use '--channel main' if the release image does not include them yet.
+                                   Only applies when a new instance is created
+  --deployment-key <key>           Deployment key evaluated by the Cumulocity Deployment Manager (Private Preview).
+                                   Defaults to 'demo' (set by the image). Implies --deployment-manager.
+                                   Can also be set using the DEPLOYMENT_KEY env variable (which also implies --deployment-manager)
   --skip-website                   Don't open Cumulocity webpage
   --dry                            Dry Run
   --debug                          Turn on script debugging
@@ -76,6 +85,12 @@ Examples
 
   c8y tedge container-bundle start mydevice001 --channel main
   # Start a container using the latest image built from the main branch (e.g. to try unreleased features)
+
+  c8y tedge container-bundle start mydevice001 --deployment-manager --channel main
+  # Start a container with the Cumulocity Deployment Manager (Private Preview) flows enabled
+
+  c8y tedge container-bundle start mydevice001 --deployment-key factory-a --channel main
+  # Start a container with the Cumulocity Deployment Manager (Private Preview) flows enabled using a custom deployment key
 
   c8y tedge container-bundle start --port-offset 10
   # Start a container and publish ports but offset them by 100, e.g. 1883 => 1893, 8000 => 8010, 8001 => 8011
@@ -125,6 +140,14 @@ while [ $# -gt 0 ]; do
             usage
             exit 0
             ;;
+        --deployment-manager)
+            DEPLOYMENT_MANAGER=1
+            ;;
+        --deployment-key)
+            DEPLOYMENT_KEY="$2"
+            DEPLOYMENT_MANAGER=1
+            shift
+            ;;
         --skip-website)
             OPEN_WEBSITE=0
             ;;
@@ -140,6 +163,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+# A deployment key (from --deployment-key or the DEPLOYMENT_KEY env variable) implies --deployment-manager
+if [ -n "$DEPLOYMENT_KEY" ]; then
+    DEPLOYMENT_MANAGER=1
+fi
 
 # Only set if rest arguments are defined
 if [ "${#POSITIONAL_ARGS[@]}" -gt 0 ]; then
@@ -339,6 +367,9 @@ VOLUME_CREDENTIALS="${CONTAINER_NAME}-creds"
 EXISTING_CONTAINER_STATE=$($C8Y_TEDGE_CONTAINER_CLI container list -a --filter "label=c8y.tedge.container.bundle=1" --filter "name=^/?${CONTAINER_NAME}$" --format="{{.State}}" 2>/dev/null ||:)
 if [ -n "$EXISTING_CONTAINER_STATE" ]; then
     echo "container-bundle already exists: name=$CONTAINER_NAME" >&2
+    if [ "$DEPLOYMENT_MANAGER" = 1 ]; then
+        echo "Warning: --deployment-manager only applies to new instances. Delete the instance first to apply it. name=$CONTAINER_NAME" >&2
+    fi
     case "$EXISTING_CONTAINER_STATE" in
         running)
             echo "Container is already running. name=$CONTAINER_NAME" >&2
@@ -410,6 +441,19 @@ if [ "$C8Y_TEDGE_CONTAINER_CLI" = docker ]; then
     )
 fi
 
+
+# Cumulocity Deployment Manager (Private Preview)
+if [ "$DEPLOYMENT_MANAGER" = 1 ]; then
+    echo "Enabling the Cumulocity Deployment Manager (Private Preview) flows" >&2
+    RUN_OPTIONS+=(
+        -e "DEPLOYMENT_MANAGER=1"
+    )
+    if [ -n "$DEPLOYMENT_KEY" ]; then
+        RUN_OPTIONS+=(
+            -e "DEPLOYMENT_KEY=${DEPLOYMENT_KEY}"
+        )
+    fi
+fi
 
 port() {
     # return a port with a given offset to try
