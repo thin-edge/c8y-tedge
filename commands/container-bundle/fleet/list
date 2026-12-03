@@ -75,11 +75,12 @@ env_value() {
         DEPLOYMENT_MANAGER=$(env_value DEPLOYMENT_MANAGER "$FLEET_DIR/.env")
         DEPLOYMENT_KEY=$(env_value DEPLOYMENT_KEY "$FLEET_DIR/.env")
         URL=$(env_value TEDGE_C8Y_URL "$FLEET_DIR/.env")
+        GROUP_ID=$(env_value id "$FLEET_DIR/group.txt")
         if [ "$DEPLOYMENT_MANAGER" != 1 ]; then
             DEPLOYMENT_KEY="-"
         fi
 
-        printf '{"name":"%s","devices":"%s","running":"%s","deploymentKey":"%s","url":"%s","dir":"%s"}\n' \
-            "$NAME" "${DEVICES:-0}" "${RUNNING:-0}" "${DEPLOYMENT_KEY:--}" "https://${URL}" "${FLEET_DIR%/}"
+        printf '{"name":"%s","devices":"%s","running":"%s","deploymentKey":"%s","groupId":"%s","url":"%s","dir":"%s"}\n' \
+            "$NAME" "${DEVICES:-0}" "${RUNNING:-0}" "${DEPLOYMENT_KEY:--}" "${GROUP_ID:--}" "https://${URL}" "${FLEET_DIR%/}"
     done
-) | C8Y_SETTINGS_VIEWS_COLUMNPADDING=15 c8y util show --select name,devices,running,deploymentKey,url,dir
+) | C8Y_SETTINGS_VIEWS_COLUMNPADDING=15 c8y util show --select name,devices,running,deploymentKey,groupId,url,dir

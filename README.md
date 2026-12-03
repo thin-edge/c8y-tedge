@@ -137,9 +137,14 @@ The `container-bundle fleet` subcommands start multiple tedge-container-bundle i
 
 Each device is registered in Cumulocity using the Cumulocity Certificate Authority feature (or basic auth if the feature is not available). The instances don't publish any ports on the host and don't mount the container engine socket, so they don't conflict with each other.
 
+The devices are added to a root device group named after the fleet, so the fleet is easy to find in Cumulocity. The group is created if it doesn't exist, and each device joins it when it connects for the first time. Use `--group <name>` to choose another group, or `--no-group` to skip it.
+
 ```sh
 # Start a fleet called 'demo' with 3 devices (demo-01, demo-02, demo-03)
 c8y tedge container-bundle fleet start demo --channel main
+
+# Start the fleet (or start it again) and open its device group in Device Management
+c8y tedge container-bundle fleet start demo --open
 
 # Start a fleet with 10 devices which evaluate the 'factory-a' deployment
 c8y tedge container-bundle fleet start factory --count 10 --deployment-key factory-a --channel main
@@ -159,6 +164,7 @@ The fleet files are written to `~/.c8y-tedge/fleets/<name>/` (or `$C8Y_TEDGE_FLE
 * `docker-compose.yaml`: one service per device, each with its own volumes
 * `.env`: the image, deployment settings and device secrets (only readable by the current user)
 * `devices.txt`: the device ids, used to delete the devices from Cumulocity
+* `group.txt`: the id of the fleet's device group
 
 You can manage a fleet with the generated files directly, e.g. `docker compose -f ~/.c8y-tedge/fleets/demo/docker-compose.yaml logs -f`, or edit the `.env` file to change the image or the deployment key and run `fleet start` again.
 
@@ -172,6 +178,10 @@ c8y tedge container-bundle fleet stop demo
 # Delete a fleet, its volumes and its devices in Cumulocity
 c8y tedge container-bundle fleet delete demo
 ```
+
+`fleet delete` also removes the device group, but only if `fleet start` created it and it doesn't contain any other assets.
+
+A fleet started before device groups were added gets its group the next time you run `fleet start`. The devices which have already connected are added to it then; run `fleet start` again later for the others.
 
 The fleet instances also show up in `c8y tedge container-bundle list`, and you can open a shell in one of them using `c8y tedge container-bundle shell demo-01`.
 
