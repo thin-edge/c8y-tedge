@@ -137,14 +137,14 @@ The `container-bundle fleet` subcommands start multiple tedge-container-bundle i
 
 Each device is registered in Cumulocity using the Cumulocity Certificate Authority feature (or basic auth if the feature is not available). The instances don't publish any ports on the host and don't mount the container engine socket, so they don't conflict with each other.
 
-The devices are added to a root device group named after the fleet, so the fleet is easy to find in Cumulocity. The group is created if it doesn't exist, and each device joins it when it connects for the first time. Use `--group <name>` to choose another group, or `--no-group` to skip it.
+The devices are added to a root device group named after the fleet, so the fleet is easy to find in Cumulocity. The group is opened in Device Management unless `--skip-website` is given. The group is created if it doesn't exist, and each device joins it when it connects for the first time. Use `--group <name>` to choose another group, or `--no-group` to skip it.
 
 ```sh
 # Start a fleet called 'demo' with 3 devices (demo-01, demo-02, demo-03)
 c8y tedge container-bundle fleet start demo --channel main
 
-# Start the fleet (or start it again) and open its device group in Device Management
-c8y tedge container-bundle fleet start demo --open
+# Start the fleet (or start it again) without opening its device group in Device Management
+c8y tedge container-bundle fleet start demo --skip-website
 
 # Start a fleet with 10 devices which evaluate the 'factory-a' deployment
 c8y tedge container-bundle fleet start factory --count 10 --deployment-key factory-a --channel main

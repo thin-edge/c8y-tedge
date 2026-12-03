@@ -13,7 +13,7 @@ C8Y_TEDGE_FLEET_DIR="${C8Y_TEDGE_FLEET_DIR:-$HOME/.c8y-tedge/fleets}"
 FLEET_DIR=
 GROUP_NAME="${GROUP_NAME:-}"
 USE_GROUP=1
-OPEN_WEBSITE="${OPEN_WEBSITE:-0}"
+OPEN_WEBSITE="${OPEN_WEBSITE:-1}"
 DRY_RUN=0
 
 if [ "${DEBUG:-}" = 1 ]; then
@@ -42,7 +42,7 @@ does not exist), so that the fleet is easy to find. A device is added to the gro
 
 If the fleet already exists, then the existing instances are started again (the devices are not re-registered).
 
-c8y tedge container-bundle fleet start [NAME] [--count <int>] [--prefix <device_prefix>] [--open]
+c8y tedge container-bundle fleet start [NAME] [--count <int>] [--prefix <device_prefix>] [--skip-website]
 
 Arguments
   --count <int>                    Number of devices in the fleet. Defaults to 3
@@ -58,8 +58,8 @@ Arguments
   --no-deployment-manager          Don't enable the Cumulocity Deployment Manager (Private Preview) flows
   --group <name>                   Name of the root device group the devices are added to. Defaults to '<NAME>'
   --no-group                       Don't add the devices to a device group
-  --open                           Open the fleet's device group in the Device Management application.
-                                   Also works for an existing fleet
+  --skip-website                   Don't open the fleet's device group in the Device Management application.
+                                   By default it is opened, also when starting an existing fleet
   --dir <path>                    Directory to write the fleet files to. Defaults to \$C8Y_TEDGE_FLEET_DIR/<NAME>.
                                    Note: 'fleet list' only shows fleets under \$C8Y_TEDGE_FLEET_DIR, and the same
                                    --dir value must be given to 'fleet stop' and 'fleet delete'
@@ -75,8 +75,8 @@ Examples
   c8y tedge container-bundle fleet start demo --count 5 --channel main
   # Start a fleet called 'demo' with 5 devices (demo-01 to demo-05) using the image built from the main branch
 
-  c8y tedge container-bundle fleet start demo --open
-  # Start the 'demo' fleet (or start it again if it exists) and open its device group in Device Management
+  c8y tedge container-bundle fleet start demo --skip-website
+  # Start the 'demo' fleet (or start it again if it exists) without opening its device group in Device Management
 
   c8y tedge container-bundle fleet start demo --group "Demo fleet"
   # Start a fleet and add its devices to the device group 'Demo fleet'
@@ -142,8 +142,8 @@ while [ $# -gt 0 ]; do
         --no-group)
             USE_GROUP=0
             ;;
-        --open)
-            OPEN_WEBSITE=1
+        --skip-website)
+            OPEN_WEBSITE=0
             ;;
         --help|-h)
             usage
@@ -223,7 +223,7 @@ open_group() {
     # Open the device group of the fleet in the Device Management application
     group_id="$1"
     if [ -z "$group_id" ]; then
-        echo "Warning: The fleet has no device group, so there is nothing to open" >&2
+        # The fleet has no device group (e.g. --no-group), so there is nothing to open
         return 0
     fi
     if [ "$DRY_RUN" = 1 ]; then
